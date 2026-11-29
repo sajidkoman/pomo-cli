@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import argparse, json, os, random, shlex, shutil, socket, subprocess, sys, time
+import argparse, json, os, random, shlex, shutil, socket, subprocess, sys, time, select, termios, tty
 from pathlib import Path
 
 WORK_SOURCES = [
@@ -20,7 +20,7 @@ def notify(title, body):
 def playerctl(*args):
     if not shutil.which("playerctl"):
         return False
-    return subprocess.run(["playerctl", *args], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    return subprocess.run(["playerctl", "--player=spotify", *args], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
 def read_state():
@@ -133,13 +133,53 @@ def send(cmd, **kwargs):
     except OSError as e: print(f"Cannot reach Pomodoro daemon: {e}",file=sys.stderr); return 1
 
 
+def watch():
+    fd = sys.stdin.fileno()
+    interactive = sys.stdin.isatty() and sys.stdout.isatty()
+    old_settings = termios.tcgetattr(fd) if interactive else None
+    if interactive:
+        tty.setcbreak(fd)
+    try:
+        while True:
+            s = read_state()
+            phase = s.get("phase", "stopped")
+            remaining = snapshot(s).get("remaining_seconds", 0)
+            phase_key = s.get("resume_phase", "work") if phase == "paused" else phase
+            total = max(1, int(s.get(f"{phase_key}_minutes", 20 if phase_key == "work" else 5)) * 60)
+            filled = min(30, int(30 * max(0, total - remaining) / total))
+            bar = "#" * filled + "-" * (30 - filled)
+            clock = f"{remaining // 60:02d}:{remaining % 60:02d}"
+            screen = f"POMODORO | SESSION {s.get('session', 0)}\n\n[{phase.upper()}] {clock}\n[{bar}]\n\nSpace: pause/resume  n: skip  +: add  q: exit\n"
+            sys.stdout.write("\033[2J\033[H" + screen)
+            sys.stdout.flush()
+            if interactive:
+                ready, _, _ = select.select([fd], [], [], 1)
+                if ready:
+                    key = sys.stdin.read(1)
+                    if key.lower() == "q":
+                        return 0
+                    action = {" ": "pause" if phase in ("work", "rest") else "resume", "n": "skip", "+": "add"}.get(key)
+                    if action and phase != "stopped":
+                        send(action)
+            else:
+                time.sleep(1)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if interactive:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+        sys.stdout.write("\033[0m\n")
+        sys.stdout.flush()
+
+
 def main():
     p=argparse.ArgumentParser(prog="pomo",description="Pomodoro timer with Spotify and AGS-readable JSON status")
     sub=p.add_subparsers(dest="action",required=True)
     st=sub.add_parser("start"); st.add_argument("--work",type=int,default=20,help="work minutes (default 20)"); st.add_argument("--rest",type=int,default=5,help="rest minutes (default 5)"); st.add_argument("--add-seconds",type=int,default=300,help="seconds per add command (default 300)"); st.add_argument("--add-command",help="optional shell-like command launched on each add, e.g. 'notify-send Added-time'")
-    for name in ("status","pause","resume","skip","stop"): sub.add_parser(name)
+    for name in ("status","pause","resume","skip","stop","watch"): sub.add_parser(name)
     ad=sub.add_parser("add"); ad.add_argument("minutes",nargs="?",type=float,help="minutes; omit to use configured shortcut amount")
     a=p.parse_args()
+    if a.action=="watch": return watch()
     if a.action=="start":
         if a.work<=0 or a.rest<=0 or a.add_seconds<=0: p.error("durations must be positive")
         if SOCK.exists(): print("A Pomodoro daemon may already be running; use pomo status or pomo stop.",file=sys.stderr); return 1
