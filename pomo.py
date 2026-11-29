@@ -14,13 +14,29 @@ SOCK = BASE / "pomo.sock"
 
 def notify(title, body):
     if shutil.which("notify-send"):
-        subprocess.run(["notify-send", title, body], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(["notify-send", title, body], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 def playerctl(*args):
     if not shutil.which("playerctl"):
         return False
-    return subprocess.run(["playerctl", "--player=spotify", *args], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    try:
+        return subprocess.run(["playerctl", "--player=spotify", *args], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def play_music():
+    kind, uri = random.choice(WORK_SOURCES)
+    playerctl("open", uri)
+    playerctl("shuffle", "On")
+    if kind == "playlist":
+        playerctl("loop", "Playlist")
+    playerctl("play")
+    return kind, uri
 
 
 def read_state():
@@ -29,10 +45,13 @@ def read_state():
 
 
 def write_state(s):
-    BASE.mkdir(parents=True, exist_ok=True)
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(s, indent=2) + "\n")
-    tmp.replace(STATE)
+    try:
+        BASE.mkdir(parents=True, exist_ok=True)
+        tmp = STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(s, indent=2) + "\n")
+        tmp.replace(STATE)
+    except OSError:
+        pass
 
 
 def snapshot(s):
@@ -43,13 +62,6 @@ def snapshot(s):
     return out
 
 
-def choose_music():
-    kind, uri = random.choice(WORK_SOURCES)
-    playerctl("open", uri)
-    if kind == "playlist": playerctl("shuffle", "On")
-    return kind, uri
-
-
 def daemon(work, rest, add_seconds, add_command):
     BASE.mkdir(parents=True, exist_ok=True)
     try: SOCK.unlink()
@@ -57,7 +69,7 @@ def daemon(work, rest, add_seconds, add_command):
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(str(SOCK)); os.chmod(SOCK, 0o600); server.listen(8); server.settimeout(0.25)
     s = {"phase":"work", "work_minutes":work, "rest_minutes":rest, "deadline":time.time()+work*60, "remaining":work*60, "session":1, "add_seconds":add_seconds, "add_command":add_command, "source":None}
-    kind, uri = choose_music(); s["source"] = {"type":kind,"uri":uri}
+    kind, uri = play_music(); s["source"] = {"type":kind,"uri":uri}
     write_state(s); notify("Pomodoro: focus", f"Work session started ({work} minutes)")
     try:
         while True:
@@ -70,13 +82,15 @@ def daemon(work, rest, add_seconds, add_command):
                 if reply.get("quit"): break
                 s = read_state()
             except socket.timeout: pass
+            except (OSError, ValueError, TypeError):
+                continue
             if s["phase"] in ("work", "rest") and time.time() >= s.get("deadline", 0):
                 if s["phase"] == "work":
                     s.update(phase="rest", deadline=time.time()+rest*60, remaining=rest*60)
                     playerctl("pause"); notify("Pomodoro: break", f"Rest for {rest} minutes")
                 else:
                     s.update(phase="work", deadline=time.time()+work*60, remaining=work*60, session=s.get("session",0)+1)
-                    kind, uri = choose_music(); s["source"]={"type":kind,"uri":uri}
+                    kind, uri = play_music(); s["source"]={"type":kind,"uri":uri}
                     notify("Pomodoro: focus", f"Work session {s['session']} ({work} minutes)")
                 write_state(s)
     finally:
@@ -114,7 +128,7 @@ def handle(c, s):
             s.update(phase="rest",deadline=time.time()+s.get("rest_minutes",5)*60,remaining=s.get("rest_minutes",5)*60); playerctl("pause"); notify("Pomodoro: break","Work skipped; break started")
         elif s["phase"] == "rest":
             s.update(phase="work",deadline=time.time()+s.get("work_minutes",20)*60,remaining=s.get("work_minutes",20)*60,session=s.get("session",0)+1)
-            kind,uri=choose_music(); s["source"]={"type":kind,"uri":uri}; notify("Pomodoro: focus","Break skipped; work started")
+            kind,uri=play_music(); s["source"]={"type":kind,"uri":uri}; notify("Pomodoro: focus","Break skipped; work started")
         write_state(s); return {"ok":True}
     return {"error":"Unknown command"}
 
@@ -130,15 +144,14 @@ def send(cmd, **kwargs):
         elif cmd=="stop": print("Stopped")
         else: print(result)
         return 0
-    except OSError as e: print(f"Cannot reach Pomodoro daemon: {e}",file=sys.stderr); return 1
+    except (OSError, ValueError) as e: print(f"Cannot reach Pomodoro daemon: {e}",file=sys.stderr); return 1
 
 
 def watch():
     fd = sys.stdin.fileno()
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     old_settings = termios.tcgetattr(fd) if interactive else None
-    if interactive:
-        tty.setcbreak(fd)
+    if interactive: tty.setcbreak(fd)
     try:
         while True:
             s = read_state()
@@ -149,27 +162,26 @@ def watch():
             filled = min(30, int(30 * max(0, total - remaining) / total))
             bar = "#" * filled + "-" * (30 - filled)
             clock = f"{remaining // 60:02d}:{remaining % 60:02d}"
-            screen = f"POMODORO | SESSION {s.get('session', 0)}\n\n[{phase.upper()}] {clock}\n[{bar}]\n\nSpace: pause/resume  n: skip  +: add  q: exit\n"
-            sys.stdout.write("\033[2J\033[H" + screen)
-            sys.stdout.flush()
+            screen = f"POMODORO | SESSION {s.get('session', 0)}\n\n[{phase.upper()}] {clock}\n[{bar}]\n\nSpace: pause/resume  [n] next track  +: add  [q] exit\n"
+            sys.stdout.write("\033[2J\033[H" + screen); sys.stdout.flush()
             if interactive:
                 ready, _, _ = select.select([fd], [], [], 1)
                 if ready:
                     key = sys.stdin.read(1)
-                    if key.lower() == "q":
-                        return 0
-                    action = {" ": "pause" if phase in ("work", "rest") else "resume", "n": "skip", "+": "add"}.get(key)
-                    if action and phase != "stopped":
-                        send(action)
-            else:
-                time.sleep(1)
-    except KeyboardInterrupt:
+                    if key.lower() == "q": return 0
+                    if key.lower() == "n":
+                        playerctl("next")
+                    else:
+                        action = {" ": "pause" if phase in ("work", "rest") else "resume", "+": "add"}.get(key)
+                        if action and phase != "stopped": send(action)
+            else: time.sleep(1)
+    except (KeyboardInterrupt, OSError):
         return 130
     finally:
         if interactive:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-        sys.stdout.write("\033[0m\n")
-        sys.stdout.flush()
+            try: termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            except (OSError, termios.error): pass
+        sys.stdout.write("\033[0m\n"); sys.stdout.flush()
 
 
 def main():
@@ -177,8 +189,10 @@ def main():
     sub=p.add_subparsers(dest="action",required=True)
     st=sub.add_parser("start"); st.add_argument("--work",type=int,default=20,help="work minutes (default 20)"); st.add_argument("--rest",type=int,default=5,help="rest minutes (default 5)"); st.add_argument("--add-seconds",type=int,default=300,help="seconds per add command (default 300)"); st.add_argument("--add-command",help="optional shell-like command launched on each add, e.g. 'notify-send Added-time'")
     for name in ("status","pause","resume","skip","stop","watch"): sub.add_parser(name)
+    for name in ("next", "skip-track"): sub.add_parser(name)
     ad=sub.add_parser("add"); ad.add_argument("minutes",nargs="?",type=float,help="minutes; omit to use configured shortcut amount")
     a=p.parse_args()
+    if a.action=="next" or a.action=="skip-track": return 0 if playerctl("next") else 1
     if a.action=="watch": return watch()
     if a.action=="start":
         if a.work<=0 or a.rest<=0 or a.add_seconds<=0: p.error("durations must be positive")
